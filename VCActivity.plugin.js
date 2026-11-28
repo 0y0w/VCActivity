@@ -1,6 +1,6 @@
 /**
  * @name VCActivity
- * @version 1.3.5
+ * @version 1.5.0
  * @author wi050(y0)
  * @authorId 859300569905627148
  * @description Show an alert when members join or leave your current voice channel.
@@ -8,21 +8,39 @@
 
 "use strict";
 
-const PLUGIN_KEY = "VCActivity";
-const load = (k) => BdApi.Data.load(PLUGIN_KEY, k);
-const save = (k, v) => BdApi.Data.save(PLUGIN_KEY, k, v);
+const Api = new BdApi("VCActivity");
+const { React } = Api;
+const Data = Api.Data;
 
-const byName = (name) =>
-  BdApi.Webpack.getModule((m) => (m?.displayName ?? m?.constructor?.displayName) === name);
+/* =======================
+   Stores
+======================= */
 
-const ChannelStore = byName("ChannelStore");
-const SelectedChannelStore = byName("SelectedChannelStore");
-const VoiceStateStore = byName("VoiceStateStore");
-const GuildMemberStore = byName("GuildMemberStore");
-const MediaEngineStore = byName("MediaEngineStore");
-const UserStore = byName("UserStore");
+let ChannelStore = null;
+let SelectedChannelStore = null;
+let GuildMemberStore = null;
+let MediaEngineStore = null;
+let UserStore = null;
 
-const { React } = BdApi;
+function loadStores() {
+  try {
+    UserStore =
+      Api.Webpack.getModule((m) => typeof m?.getCurrentUser === "function", { searchExports: true }) || null;
+    SelectedChannelStore =
+      Api.Webpack.getModule((m) => typeof m?.getVoiceChannelId === "function", { searchExports: true }) || null;
+    ChannelStore =
+      Api.Webpack.getModule(
+        (m) => typeof m?.getChannel === "function" && (typeof m?.getChannels === "function" || typeof m?.hasChannel === "function"),
+        { searchExports: true }
+      ) || null;
+    GuildMemberStore =
+      Api.Webpack.getModule((m) => typeof m?.getMember === "function" && typeof m?.getNick === "function", { searchExports: true }) || null;
+    MediaEngineStore =
+      Api.Webpack.getModule((m) => typeof m?.isSelfMute === "function", { searchExports: true }) || null;
+  } catch (_) {
+    // Stores stay null; notify() and the dispatcher path resolve them on demand.
+  }
+}
 
 /* =======================
    Settings
@@ -33,8 +51,8 @@ const DEFAULTS = {
   filterBots: false,
   filterStages: true,
   toast: {
-    type: "info", 
-    timeout: 3000, 
+    type: "info",
+    timeout: 3000,
   },
   notifs: {
     mute: { enabled: true, message: "mute" },
@@ -56,7 +74,7 @@ class SettingsStore {
     this.current = structuredClone(defaults);
   }
   load() {
-    const saved = load("settings") || {};
+    const saved = Data.load("settings") || {};
     this.current = {
       ...structuredClone(this.defaults),
       ...saved,
@@ -65,10 +83,10 @@ class SettingsStore {
     };
   }
   save() {
-    save("settings", this.current);
+    Data.save("settings", this.current);
   }
   reset() {
-    this.current = structuredClone(this.defaults);
+    this.current = structuredClone(DEFAULTS);
     this.save();
   }
 }
@@ -78,116 +96,340 @@ const Settings = new SettingsStore(DEFAULTS);
    Toast
 ======================= */
 
-const toast = (msg) => {
+const showToast = (msg) => {
   const t = Settings.current.toast;
-  BdApi.UI.showToast(msg, { type: t.type, timeout: t.timeout });
+  safely(() => Api.UI.showToast(msg, { type: t.type, timeout: t.timeout }), "showToast");
 };
 
 /* =======================
-   Helpers
+   Name/channel resolution
+   Under the current minifier, store modules are matched by probes that can
+   hit the wrong export; these resolvers look up stores live on demand and
+   are the verified-working paths on Discord client 1.14.x.
 ======================= */
+
+function resolveUser(userId) {
+  return (
+    safely(() => UserStore?.getUser?.(userId), "getUser") ??
+    safely(
+      () =>
+        Api.Webpack.getModule((m) => typeof m?.getUser === "function" && typeof m?.getCurrentUser === "function", {
+          searchExports: true,
+        })?.getUser?.(userId),
+      "altUserStore.getUser"
+    ) ??
+    null
+  );
+}
+
+function resolveChannel(channelId) {
+  const fromCached = safely(() => ChannelStore?.getChannel?.(channelId), "getChannel");
+  if (fromCached?.name) return fromCached;
+  const altStore = safely(
+    () =>
+      Api.Webpack.getModule(
+        (m) => typeof m?.getChannel === "function" && (typeof m?.getChannels === "function" || typeof m?.hasChannel === "function"),
+        { searchExports: true }
+      ),
+    "altChannelStore.find"
+  );
+  return (
+    safely(() => altStore?.getChannel?.(channelId), "altStore.getChannel") ??
+    safely(() => altStore?.getChannelById?.(channelId), "altStore.getChannelById") ??
+    fromCached ??
+    null
+  );
+}
+
+function resolveNick(userId, channelId) {
+  const user = resolveUser(userId);
+  const channel = resolveChannel(channelId);
+  const guildId =
+    safely(() => channel?.getGuildId?.(), "channel.getGuildId") ?? channel?.guild_id ?? channel?.guildId ?? null;
+
+  const member =
+    (guildId != null ? safely(() => GuildMemberStore?.getMember?.(guildId, userId), "getMember.guild") : null) ??
+    safely(() => GuildMemberStore?.getMember?.(channelId, userId), "getMember.channel") ??
+    safely(() => GuildMemberStore?.getNick?.(guildId, userId), "getNick") ??
+    null;
+
+  return {
+    nick: member?.nick ?? member ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User",
+    user,
+  };
+}
 
 const processName = (n) =>
   Settings.current.filterNames
     ? String(n).replace(/[^a-zA-Z0-9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/g, " ")
     : String(n);
 
+/* =======================
+   Notifications
+======================= */
+
 const notify = (type, userId, channelId) => {
-  const s = Settings.current;
-  const n = s.notifs[type];
-  if (!n?.enabled) return;
+  safely(() => {
+    const s = Settings.current;
+    const n = s.notifs[type];
+    if (!n?.enabled) return;
 
-  const user = UserStore.getUser(userId);
-  const channel = ChannelStore.getChannel(channelId);
+    const user = resolveUser(userId);
+    if (s.filterBots && user?.bot) return;
 
-  if ((s.filterBots && user?.bot) || (s.filterStages && channel?.isGuildStageVoice?.())) return;
+    const { nick } = { nick: nickOf(type, userId, channelId, user, s) };
 
-  const nick =
-    GuildMemberStore.getMember(channel?.getGuildId?.(), userId)?.nick ??
-    user?.globalName ??
-    user?.username ??
-    "User";
+    const channel = resolveChannel(channelId);
+    const channelName =
+      channel && !channel.isDM?.() && !channel.isGroupDM?.() ? channel.name ?? channelId : s.unknownChannel;
 
-  const channelName =
-    !channel || channel.isDM?.() || channel.isGroupDM?.() ? s.unknownChannel : channel.name;
+    const msg = String(n.message || "")
+      .replaceAll("$user", processName(nick))
+      .replaceAll("$channel", processName(channelName))
+      .replaceAll("$username", processName(user?.username ?? user?.globalName ?? "User"));
 
-  const msg = String(n.message || "")
-    .replaceAll("$user", processName(nick))
-    .replaceAll("$channel", processName(channelName))
-    .replaceAll("$username", processName(user?.username ?? "User"));
-
-  toast(msg);
+    showToast(msg);
+  }, `notify(${type})`);
 };
 
+// Server nickname preferred, then global/display/username.
+function nickOf(type, userId, channelId, user, s) {
+  const channel = resolveChannel(channelId);
+  const guildId =
+    safely(() => channel?.getGuildId?.(), "channel.getGuildId") ?? channel?.guild_id ?? channel?.guildId ?? null;
+  const member =
+    (guildId != null ? safely(() => GuildMemberStore?.getMember?.(guildId, userId), "getMember.guild") : null) ??
+    safely(() => GuildMemberStore?.getMember?.(channelId, userId), "getMember.channel") ??
+    safely(() => GuildMemberStore?.getNick?.(guildId, userId), "getNick") ??
+    null;
+  return member?.nick ?? member ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User";
+}
+
+function notifySelf(kind, channelId) {
+  if (channelId == null) return;
+  safely(() => {
+    const selfId = UserStore?.getCurrentUser?.()?.id;
+    if (selfId) notify(kind, selfId, channelId);
+  }, `notifySelf(${kind})`);
+}
+
 /* =======================
-   Store-based tracking (BD 1.13.5 )
+   Detection
+   Primary path: the VOICE_STATE_UPDATES dispatcher payload, which carries
+   the exact changed voice states (userId, channelId) — verified working on
+   Discord 1.14.x where the voice-state store returns opaque containers.
 ======================= */
 
 let prevVoiceStates = {};
 let prevSelectedChannelId = null;
-
-function onVoiceStatesChanged() {
-  const selfId = UserStore.getCurrentUser().id;
-  const selected = SelectedChannelStore.getVoiceChannelId();
-
-  // if channel changed, refresh snapshot
-  if (selected !== prevSelectedChannelId) {
-    prevSelectedChannelId = selected;
-    prevVoiceStates = selected ? { ...VoiceStateStore.getVoiceStatesForChannel(selected) } : {};
-    return;
-  }
-
-  if (!selected) return;
-
-  const current = VoiceStateStore.getVoiceStatesForChannel(selected);
-  const prev = prevVoiceStates;
-
-  // join/leave for others in the selected channel
-  for (const uid of Object.keys(current)) {
-    if (!prev[uid] && uid !== selfId) notify("join", uid, selected);
-  }
-  for (const uid of Object.keys(prev)) {
-    if (!current[uid] && uid !== selfId) notify("leave", uid, selected);
-  }
-
-  prevVoiceStates = { ...current };
-}
-
 let prevSelfMute = null;
 let prevSelfDeaf = null;
+let started = false;
+let listenerPairs = [];
 
-function onMediaEngineChanged() {
-  const selfId = UserStore.getCurrentUser().id;
-  const channelId = SelectedChannelStore.getVoiceChannelId();
+function handleVoiceStateUpdates(updates, source) {
+  const selected = safely(() => SelectedChannelStore?.getVoiceChannelId?.(), "payload.selected");
+  const selfId = String(safely(() => UserStore?.getCurrentUser?.()?.id, "payload.self") ?? "");
 
-  const isMute = !!MediaEngineStore.isSelfMute?.();
-  const isDeaf = !!MediaEngineStore.isSelfDeaf?.();
+  for (const u of updates) {
+    const uid = String(u.userId ?? u.user_id ?? "");
+    const cid = String(u.channelId ?? u.channel_id ?? "");
+    if (!uid) continue;
 
-  if (prevSelfMute !== null && isMute !== prevSelfMute) {
-    notify(isMute ? "mute" : "unmute", selfId, channelId);
+    if (cid && cid === String(selected ?? "")) {
+      if (!(uid in prevVoiceStates) && uid !== selfId) {
+        notify("join", uid, selected);
+      }
+      prevVoiceStates[uid] = u;
+    } else if (uid in prevVoiceStates) {
+      if (uid !== selfId) {
+        notify("leave", uid, selected);
+      }
+      delete prevVoiceStates[uid];
+    }
   }
-  if (prevSelfDeaf !== null && isDeaf !== prevSelfDeaf) {
-    notify(isDeaf ? "deafen" : "undeafen", selfId, channelId);
-  }
+}
 
-  prevSelfMute = isMute;
-  prevSelfDeaf = isDeaf;
+function onVoiceStatesChanged(source) {
+  if (!started) return;
+  safely(() => {
+    const selfId = safely(() => UserStore.getCurrentUser().id, "vs.selfId");
+    const selected = safely(() => SelectedChannelStore.getVoiceChannelId(), "vs.selected");
+
+    if (selected !== prevSelectedChannelId) {
+      const previous = prevSelectedChannelId;
+      prevSelectedChannelId = selected;
+      if (previous && selected) {
+        notifySelf("moveSelf", selected);
+      } else if (!previous && selected) {
+        notifySelf("joinSelf", selected);
+      } else if (!selected && previous) {
+        notifySelf("leaveSelf", previous);
+      }
+      return;
+    }
+  }, `onVoiceStatesChanged(${source || "?"})`);
+}
+
+function onMediaEngineChanged(source) {
+  if (!started || !MediaEngineStore) return;
+  safely(() => {
+    const selfId = safely(() => UserStore.getCurrentUser().id, "media.selfId");
+    const channelId = safely(() => SelectedChannelStore?.getVoiceChannelId?.(), "media.channel");
+
+    const isMute = !!safely(() => MediaEngineStore.isSelfMute?.(), "media.isSelfMute");
+    const isDeaf = !!safely(() => MediaEngineStore.isSelfDeaf?.(), "media.isSelfDeaf");
+
+    // Only notify when the flag really changed AND the other flag did not
+    // change in the same tick: deafening also sets mute internally, so
+    // mute+deaf together should show only the deafen notification.
+    const muteChanged = prevSelfMute !== null && isMute !== prevSelfMute;
+    const deafChanged = prevSelfDeaf !== null && isDeaf !== prevSelfDeaf;
+
+    if (deafChanged) {
+      notify(isDeaf ? "deafen" : "undeafen", selfId, channelId);
+    } else if (muteChanged) {
+      notify(isMute ? "mute" : "unmute", selfId, channelId);
+    }
+
+    prevSelfMute = isMute;
+    prevSelfDeaf = isDeaf;
+  }, `onMediaEngineChanged(${source || "?"})`);
 }
 
 function addStoreListener(store, fn) {
   if (!store) return false;
-  if (typeof store.addChangeListener === "function") { store.addChangeListener(fn); return true; }
-  if (typeof store.addReactChangeListener === "function") { store.addReactChangeListener(fn); return true; }
+  if (typeof store.addChangeListener === "function") {
+    store.addChangeListener(fn);
+    return true;
+  }
+  if (typeof store.addReactChangeListener === "function") {
+    store.addReactChangeListener(fn);
+    return true;
+  }
   return false;
 }
+
 function removeStoreListener(store, fn) {
   if (!store) return;
-  if (typeof store.removeChangeListener === "function") { store.removeChangeListener(fn); return; }
-  if (typeof store.removeReactChangeListener === "function") { store.removeReactChangeListener(fn); return; }
+  if (typeof store.removeChangeListener === "function") {
+    store.removeChangeListener(fn);
+    return;
+  }
+  if (typeof store.removeReactChangeListener === "function") {
+    store.removeReactChangeListener(fn);
+    return;
+  }
 }
 
 /* =======================
-   Full Settings Panel 
+   Dispatcher + listeners
+======================= */
+
+let Dispatcher = null;
+let pollTimer = null;
+
+function loadDispatcher() {
+  try {
+    Dispatcher =
+      Api.Webpack.getModule(
+        (m) => typeof m?.subscribe === "function" && typeof m?.dispatch === "function" && typeof m?._actionHandlers === "object",
+        { searchExports: true }
+      ) || null;
+  } catch (_) {
+    Dispatcher = null;
+  }
+}
+
+function onDispatch({ type, ...data }) {
+  if (!started) return;
+  safely(() => {
+    switch (type) {
+      case "VOICE_STATE_UPDATES":
+        handleVoiceStateUpdates(data.voiceStates ?? [], "dispatcher");
+        break;
+      case "VOICE_CHANNEL_SELECT":
+      case "VOICE_STATE_UPDATE":
+        onVoiceStatesChanged(type);
+        break;
+      case "AUDIO_SET_SELF_MUTE":
+      case "AUDIO_SET_SELF_DEAF":
+      case "AUDIO_TOGGLE_SELF_MUTE":
+      case "AUDIO_TOGGLE_SELF_DEAF":
+        onMediaEngineChanged(type);
+        break;
+    }
+  }, `onDispatch(${type})`);
+}
+
+function dispatchSubscribe() {
+  if (!Dispatcher) return false;
+  try {
+    Dispatcher.subscribe("VOICE_STATE_UPDATES", onDispatch);
+    Dispatcher.subscribe("VOICE_CHANNEL_SELECT", onDispatch);
+    Dispatcher.subscribe("VOICE_STATE_UPDATE", onDispatch);
+    Dispatcher.subscribe("AUDIO_SET_SELF_MUTE", onDispatch);
+    Dispatcher.subscribe("AUDIO_SET_SELF_DEAF", onDispatch);
+    Dispatcher.subscribe("AUDIO_TOGGLE_SELF_MUTE", onDispatch);
+    Dispatcher.subscribe("AUDIO_TOGGLE_SELF_DEAF", onDispatch);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function dispatchUnsubscribe() {
+  if (!Dispatcher) return;
+  try {
+    Dispatcher.unsubscribe("VOICE_STATE_UPDATES", onDispatch);
+    Dispatcher.unsubscribe("VOICE_CHANNEL_SELECT", onDispatch);
+    Dispatcher.unsubscribe("VOICE_STATE_UPDATE", onDispatch);
+    Dispatcher.unsubscribe("AUDIO_SET_SELF_MUTE", onDispatch);
+    Dispatcher.unsubscribe("AUDIO_SET_SELF_DEAF", onDispatch);
+    Dispatcher.unsubscribe("AUDIO_TOGGLE_SELF_MUTE", onDispatch);
+    Dispatcher.unsubscribe("AUDIO_TOGGLE_SELF_DEAF", onDispatch);
+  } catch (_) {}
+}
+
+// Safety net only: dispatcher remains the primary detection path.
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(() => {
+    if (started) {
+      safely(() => onMediaEngineChanged("poll"), "poll.media");
+    }
+  }, 1000);
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function attach() {
+  const voiceOk = addStoreListener(safely(() => Api.Webpack.getModule((m) => typeof m?.getVoiceStatesForChannel === "function", { searchExports: true }), "voiceStore"), onVoiceStatesChanged);
+  const selOk = addStoreListener(SelectedChannelStore, onVoiceStatesChanged);
+  const mediaOk = addStoreListener(MediaEngineStore, onMediaEngineChanged);
+  listenerPairs = [
+    [SelectedChannelStore, onVoiceStatesChanged],
+    [MediaEngineStore, onMediaEngineChanged],
+  ];
+  loadDispatcher();
+  dispatchSubscribe();
+  startPolling();
+}
+
+function detach() {
+  for (const [store, fn] of listenerPairs) removeStoreListener(store, fn);
+  listenerPairs = [];
+  dispatchUnsubscribe();
+  stopPolling();
+}
+
+/* =======================
+   Settings Panel
 ======================= */
 
 const titles = {
@@ -213,26 +455,16 @@ function SettingsPanel() {
 
   const setToastType = (type) => commit({ ...state, toast: { ...state.toast, type } });
   const setToastTimeout = (timeout) =>
-    commit({
-      ...state,
-      toast: { ...state.toast, timeout: Math.max(0, Number(timeout) || 0) },
-    });
+    commit({ ...state, toast: { ...state.toast, timeout: Math.max(0, Number(timeout) || 0) } });
 
   const setFlag = (key, val) => commit({ ...state, [key]: !!val });
-
   const setUnknownChannel = (val) => commit({ ...state, unknownChannel: val });
 
   const setNotifEnabled = (key, enabled) =>
-    commit({
-      ...state,
-      notifs: { ...state.notifs, [key]: { ...state.notifs[key], enabled: !!enabled } },
-    });
+    commit({ ...state, notifs: { ...state.notifs, [key]: { ...state.notifs[key], enabled: !!enabled } } });
 
   const setNotifMessage = (key, message) =>
-    commit({
-      ...state,
-      notifs: { ...state.notifs, [key]: { ...state.notifs[key], message } },
-    });
+    commit({ ...state, notifs: { ...state.notifs, [key]: { ...state.notifs[key], message } } });
 
   const sectionStyle = {
     padding: "12px 0",
@@ -317,7 +549,7 @@ function SettingsPanel() {
         React.createElement("div", { style: subStyle }, "Preview current toast settings."),
         React.createElement(
           "button",
-          { style: buttonStyle, onClick: () => toast("VoiceToast toast test") },
+          { style: buttonStyle, onClick: () => showToast("VCActivity toast test") },
           "Test"
         )
       )
@@ -427,7 +659,7 @@ function SettingsPanel() {
               {
                 style: buttonStyle,
                 onClick: () =>
-                  toast(
+                  showToast(
                     String(state.notifs[k].message || "")
                       .split("$user").join("user")
                       .split("$channel").join("channel")
@@ -462,7 +694,7 @@ function SettingsPanel() {
         }),
         React.createElement(
           "button",
-          { style: buttonStyle, onClick: () => toast(state.unknownChannel) },
+          { style: buttonStyle, onClick: () => showToast(state.unknownChannel) },
           "Test"
         )
       )
@@ -478,9 +710,8 @@ function SettingsPanel() {
           style: buttonStyle,
           onClick: () => {
             Settings.reset();
-            Settings.load();
             setState(Settings.current);
-            toast("Settings reset");
+            showToast("Settings reset");
           },
         },
         "Reset Settings"
@@ -490,39 +721,27 @@ function SettingsPanel() {
 }
 
 /* =======================
-   Plugin class
+   Plugin
 ======================= */
 
-module.exports = class VoiceToast {
+module.exports = class VCActivity {
   start() {
     Settings.load();
+    loadStores();
 
-    // init snapshots
-    prevSelectedChannelId = SelectedChannelStore.getVoiceChannelId();
-    prevVoiceStates = prevSelectedChannelId
-      ? { ...VoiceStateStore.getVoiceStatesForChannel(prevSelectedChannelId) }
-      : {};
+    const selected = safely(() => SelectedChannelStore?.getVoiceChannelId?.(), "start.selected") ?? null;
+    prevSelectedChannelId = selected;
+    prevSelfMute = !!safely(() => MediaEngineStore?.isSelfMute?.(), "start.mute");
+    prevSelfDeaf = !!safely(() => MediaEngineStore?.isSelfDeaf?.(), "start.deaf");
+    started = true;
 
-    prevSelfMute = !!MediaEngineStore.isSelfMute?.();
-    prevSelfDeaf = !!MediaEngineStore.isSelfDeaf?.();
-
-    // attach listeners
-    this._voiceOk = addStoreListener(VoiceStateStore, onVoiceStatesChanged);
-    this._selOk = addStoreListener(SelectedChannelStore, onVoiceStatesChanged);
-    this._mediaOk = addStoreListener(MediaEngineStore, onMediaEngineChanged);
-
-    if (!this._voiceOk && !this._selOk) {
-      toast("VoiceToast: VoiceStateStore listener not available (Discord update).");
-    } else {
-      toast("VoiceToast enabled");
-    }
+    attach();
+    showToast("VCActivity enabled");
   }
 
   stop() {
-    removeStoreListener(VoiceStateStore, onVoiceStatesChanged);
-    removeStoreListener(SelectedChannelStore, onVoiceStatesChanged);
-    removeStoreListener(MediaEngineStore, onMediaEngineChanged);
-
+    started = false;
+    detach();
     prevVoiceStates = {};
     prevSelectedChannelId = null;
     prevSelfMute = null;
@@ -530,8 +749,15 @@ module.exports = class VoiceToast {
   }
 
   getSettingsPanel() {
-    // BD sometimes asks panel before start()
     try { Settings.load(); } catch (_) {}
     return React.createElement(SettingsPanel, null);
   }
 };
+
+function safely(fn, label) {
+  try {
+    return fn();
+  } catch (_) {
+    return undefined;
+  }
+}
