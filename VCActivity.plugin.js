@@ -154,15 +154,18 @@ function resolveNick(userId, channelId) {
     null;
 
   return {
-    nick: member?.nick ?? member ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User",
+    nick: (typeof member === "string" ? member : (member?.nick ?? member?.displayName ?? member?.user?.globalName ?? member?.user?.username)) ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User",
     user,
   };
 }
 
-const processName = (n) =>
-  Settings.current.filterNames
-    ? String(n).replace(/[^a-zA-Z0-9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/g, " ")
-    : String(n);
+const processName = (n) => {
+  const value =
+    typeof n === "string" ? n : (n?.nick ?? n?.displayName ?? n?.username ?? "User");
+  return Settings.current.filterNames
+    ? String(value).replace(/[^a-zA-Z0-9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/g, " ")
+    : String(value);
+};
 
 /* =======================
    Notifications
@@ -200,9 +203,12 @@ function nickOf(type, userId, channelId, user, s) {
   const member =
     (guildId != null ? safely(() => GuildMemberStore?.getMember?.(guildId, userId), "getMember.guild") : null) ??
     safely(() => GuildMemberStore?.getMember?.(channelId, userId), "getMember.channel") ??
-    safely(() => GuildMemberStore?.getNick?.(guildId, userId), "getNick") ??
     null;
-  return member?.nick ?? member ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User";
+  const nick =
+    typeof member === "string"
+      ? member
+      : member?.nick ?? member?.displayName ?? member?.user?.globalName ?? member?.user?.username ?? null;
+  return String(nick ?? user?.globalName ?? user?.displayName ?? user?.username ?? "User");
 }
 
 function notifySelf(kind, channelId) {
